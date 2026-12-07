@@ -1027,6 +1027,85 @@ xran_status_t xran_vMu_cp_create_and_send_ssb_pkt(uint8_t xranPortId, uint8_t ru
     return XRAN_STATUS_SUCCESS;
 }
 
+/* Places the C-plane sections of prbMap in multi-section messages. A message keeps a symbol number, from its
+ * startSymbolId; symInc = 1 moves it past the numSymbol of the preceding section (O-RAN CUS 7.5.3.3 a). A section
+ * that symInc cannot reach, e.g. after symbols without sections, starts a new message at its first symbol.
+ * A section is sent for each element with generateCpPkt; the elements without it are MTU fragments of a section,
+ * before or after its element, with the same symbols, so they do not move the symbol number. The first section gets
+ * startSym and numSyms, the symbol range of the first element as adjusted for the slot. */
+void xran_cp_place_multisection(const struct xran_prb_map *prbMap, int32_t startSym, int32_t numSyms,
+        struct xran_cp_sect_place *place)
+{
+    bool first = true;
+
+    for(uint32_t j = 0; j < prbMap->nPrbElm; j++)
+    {
+        const struct xran_prb_elm *pPrbElm = &prbMap->prbMap[j];
+        struct xran_cp_sect_place *p = &place[j];
+
+        p->startSymId = pPrbElm->nStartSymb;
+        p->numSymbol  = pPrbElm->numSymb;
+        p->symInc     = XRAN_SYMBOLNUMBER_NOTINC;
+        p->newMsg     = 0;
+        if(!pPrbElm->generateCpPkt)
+            continue;
+
+        if(first)
+        {
+            first = false;
+            p->startSymId = startSym;
+            p->numSymbol  = numSyms;
+            continue;
+        }
+
+        if(pPrbElm->nStartSymb == startSym + numSyms)
+            p->symInc = XRAN_SYMBOLNUMBER_INC;
+        else if(pPrbElm->nStartSymb != startSym)
+            p->newMsg = 1;
+        startSym = pPrbElm->nStartSymb;
+        numSyms  = pPrbElm->numSymb;
+    }
+}
+
+/* builds and sends one multi-section C-plane message with the sections params->sections[first..first + num[ */
+static int32_t xran_cp_send_multisection_msg(struct xran_device_ctx *pDevCtx, struct xran_cp_gen_params *params,
+        uint16_t first, uint16_t num, int dir, int ccId, uint8_t ruPortId, uint16_t vfId, uint8_t mu, uint8_t xranPortId)
+{
+    struct xran_common_counters *pCnt = &pDevCtx->fh_counters;
+    struct rte_mbuf *mbuf = xran_ethdi_mbuf_alloc();
+    int32_t ret;
+
+    if(unlikely(mbuf == NULL))
+    {
+        print_err("Alloc fail!\n");
+        return -1;
+    }
+
+    params->numSections = num;
+    ret = xran_prepare_ctrl_pkt(mbuf, params, ccId, ruPortId,
+                                xran_get_cp_seqid(pDevCtx, ((XRAN_DIR_DL == dir)? XRAN_DIR_DL : XRAN_DIR_UL), ccId, ruPortId),
+                                first, mu, xranPortId);
+    if(ret < 0)
+    {
+        print_err("Fail to build control plane packet - [%d:%d:%d] dir=%d\n",
+                    params->hdr.frameId, params->hdr.subframeId, params->hdr.slotId, dir);
+        rte_pktmbuf_free(mbuf);
+        return ret;
+    }
+
+    /* add in the ethernet header */
+    rte_pktmbuf_prepend(mbuf, sizeof(struct rte_ether_hdr));
+    int32_t pkt_len = rte_pktmbuf_pkt_len(mbuf);
+    pCnt->tx_counter++;
+    pCnt->tx_bytes_counter += pkt_len;
+    if(pkt_len > pDevCtx->mtu)
+        rte_panic("C-plane message of %d sections: pkt_len = %d\n", num, pkt_len);
+
+    if(pDevCtx->send_cpmbuf2ring(mbuf, ETHER_TYPE_ECPRI, vfId) != 1)
+        rte_pktmbuf_free(mbuf);
+    return ret;
+}
+
 int32_t xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, int dir, int tti, int ccId,
         struct xran_prb_map *prbMap, struct xran_prb_elm_proc_info_t *prbElmProcInfo,
         enum xran_category category,  uint8_t ctx_id, uint8_t mu, bool useSectType3, uint8_t bbuoffload)
@@ -1319,7 +1398,6 @@ int32_t xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, in
     }
     else
     {
-        int16_t startSectId=0;
         /* Generate a C-Plane message with multi sections,
         * a C-Plane message for each section*/
         if(prbMap)
@@ -1409,9 +1487,26 @@ int32_t xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, in
             cpPktGenParams.hdr.fftSize          = xran_get_conf_fftsize((void *)pDevCtx, mu);  /*Will be selected based on which numerology is getting processed*/
         }
 
+        if(numPrbElm > XRAN_MAX_SECTIONS_PER_SLOT)
+        {
+            print_err("nPrbElm %d > %d\n", numPrbElm, XRAN_MAX_SECTIONS_PER_SLOT);
+            return -1;
+        }
+        struct xran_cp_sect_place sect_place[XRAN_MAX_SECTIONS_PER_SLOT];
+        xran_cp_place_multisection(prbMap, startSym, numSyms, sect_place);
+
+        /* first section of the message being built */
+        uint16_t msgStart = 0;
         for (curPrbElm = 0, j = 0; j < numPrbElm; j++)
         {
             pPrbElm = &prbMap->prbMap[j];
+            if(sect_place[j].newMsg)
+            {
+                ret = xran_cp_send_multisection_msg(pDevCtx, &cpPktGenParams, msgStart, curPrbElm - msgStart,
+                                                    dir, ccId, ruPortId, vfId, mu, xranPortId);
+                msgStart = curPrbElm;
+                cpPktGenParams.hdr.startSymId = sect_place[j].startSymId;
+            }
             sect_geninfo[curPrbElm].exDataSize=0;
             sect_geninfo[curPrbElm].info = xran_cp_get_section_info_ptr(pDevCtx, dir, ccId, ruPortId, ctx_id, mu);
             if(sect_geninfo[curPrbElm].info == NULL)
@@ -1424,7 +1519,7 @@ int32_t xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, in
 
 
             sect_geninfo[curPrbElm].info->type        = (useSectType3 ? XRAN_CP_SECTIONTYPE_3 : XRAN_CP_SECTIONTYPE_1);
-            sect_geninfo[curPrbElm].info->startSymId  = pPrbElm->nStartSymb;
+            sect_geninfo[curPrbElm].info->startSymId  = sect_place[j].startSymId;
             sect_geninfo[curPrbElm].info->iqWidth     = cpPktGenParams.hdr.iqWidth;
             sect_geninfo[curPrbElm].info->compMeth    = cpPktGenParams.hdr.compMeth;
             sect_geninfo[curPrbElm].info->id          = pPrbElm->startSectId;
@@ -1438,28 +1533,10 @@ int32_t xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, in
             sect_geninfo[curPrbElm].info->rb          = XRAN_RBIND_EVERY;
             sect_geninfo[curPrbElm].info->startPrbc   = pPrbElm->UP_nRBStart;
             sect_geninfo[curPrbElm].info->numPrbc     = pPrbElm->UP_nRBSize;
-            sect_geninfo[curPrbElm].info->numSymbol   = pPrbElm->numSymb;
+            sect_geninfo[curPrbElm].info->numSymbol   = sect_place[j].numSymbol;
             sect_geninfo[curPrbElm].info->reMask      = (pPrbElm->reMask ? pPrbElm->reMask: 0xfff); /*Taking reMask from prbElm, setting to 0xfff if 0*/
             sect_geninfo[curPrbElm].info->beamId      = pPrbElm->nBeamIndex;
-
-            if(startSym == pPrbElm->nStartSymb)
-                sect_geninfo[curPrbElm].info->symInc  = XRAN_SYMBOLNUMBER_NOTINC;
-            else
-            {
-                if((startSym + numSyms) == pPrbElm->nStartSymb)
-                {
-                    sect_geninfo[curPrbElm].info->symInc  = XRAN_SYMBOLNUMBER_INC;
-                    startSym  =   pPrbElm->nStartSymb;
-                    numSyms   =   pPrbElm->numSymb;
-                }
-                else
-                {
-                    sect_geninfo[curPrbElm].info->startSymId = startSym;
-                    sect_geninfo[curPrbElm].info->numSymbol  = numSyms;
-                    print_dbg("Last startSym is %d. Last numSyms is %d. But current pPrbElm->nStartSymb is %d.\n", startSym, numSyms, pPrbElm->nStartSymb);
-                }
-            }
-
+            sect_geninfo[curPrbElm].info->symInc      = sect_place[j].symInc;
 
             for(uint8_t locSym = 0; locSym < XRAN_NUM_OF_SYMBOL_PER_SLOT; locSym++)
             {
@@ -1525,43 +1602,9 @@ int32_t xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, in
             }
         }
 
-        cpPktGenParams.numSections          = curPrbElm;
-
-        mbuf = xran_ethdi_mbuf_alloc();
-        if(unlikely(mbuf == NULL))
-        {
-            print_err("Alloc fail!\n");
-            ret=-1;
-            goto _create_and_send_section_error;
-        }
-
-        seqId = xran_get_cp_seqid(pDevCtx, ((XRAN_DIR_DL == dir)? XRAN_DIR_DL : XRAN_DIR_UL), ccId, ruPortId);
-        ret = xran_prepare_ctrl_pkt(mbuf, &cpPktGenParams, ccId, ruPortId, seqId, startSectId, mu, xranPortId);
-
-        if(ret < 0)
-        {
-            print_err("Fail to build control plane packet - [%d:%d:%d] dir=%d\n",
-                        frameId, sfId, slotId, dir);
-        }
-        else
-        {
-
-            int32_t cp_sent = 0;
-            int32_t pkt_len = 0;
-            /* add in the ethernet header */
-            struct rte_ether_hdr *const h = (void *)rte_pktmbuf_prepend(mbuf, sizeof(*h));
-            pkt_len = rte_pktmbuf_pkt_len(mbuf);
-            pCnt->tx_counter++;
-            pCnt->tx_bytes_counter += pkt_len; //rte_pktmbuf_pkt_len(mbuf);
-            if(pkt_len > pDevCtx->mtu)
-                rte_panic("section %d: pkt_len = %d maxExtBufSize %d\n", curPrbElm, pkt_len, pPrbElm->bf_weight.maxExtBufSize);
-
-            cp_sent = pDevCtx->send_cpmbuf2ring(mbuf, ETHER_TYPE_ECPRI, vfId);
-            if(cp_sent != 1)
-            {
-                rte_pktmbuf_free(mbuf);
-            }
-        }
+        if(curPrbElm > msgStart)
+            ret = xran_cp_send_multisection_msg(pDevCtx, &cpPktGenParams, msgStart, curPrbElm - msgStart,
+                                                dir, ccId, ruPortId, vfId, mu, xranPortId);
 
         struct xran_section_info *info;
         for (j = 0; j < numPrbElm; j++)
