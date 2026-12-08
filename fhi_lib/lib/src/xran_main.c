@@ -5340,24 +5340,29 @@ int32_t xran_set_debug_stop(int32_t value, int32_t count)
 }
 
 
-int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu)
+int32_t xran_get_max_prb_per_pkt(uint32_t mtu, int16_t iqWidth, int16_t compMeth)
 {
-    int32_t i,j = 0;
-    int16_t iqwidth, compMeth;
-    struct xran_prb_elm *p_prb_elm_src;
-    int32_t nRBremain;
-    int32_t eth_xran_up_headers_sz;
-    int32_t nmaxRB;
-    uint32_t nRBSize=0;
-
-    iqwidth = p_PrbMapIn->prbMap[0].iqWidth;
-    compMeth = p_PrbMapIn->prbMap[0].compMethod;
-    eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
-    nmaxRB  = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
-                (xran_get_iqdata_len(1, iqwidth, compMeth) + sizeof(struct data_section_hdr));
+    if (iqWidth == 0)
+        iqWidth = 16;   /* as the U-plane TX */
+    const int32_t eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
+    int32_t nmaxRB = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
+                (xran_get_iqdata_len(1, iqWidth, compMeth) + sizeof(struct data_section_hdr));
 
     if (mtu==9600)
         nmaxRB--;   //for some reason when mtu is 9600, only 195 RB can be sent, not 196
+
+    return nmaxRB;
+}
+
+int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu)
+{
+    int32_t i,j = 0;
+    struct xran_prb_elm *p_prb_elm_src;
+    int32_t nRBremain;
+    int32_t nmaxRB;
+    uint32_t nRBSize=0;
+
+    nmaxRB = xran_get_max_prb_per_pkt(mtu, p_PrbMapIn->prbMap[0].iqWidth, p_PrbMapIn->prbMap[0].compMethod);
 
     for (i = 0;i < p_PrbMapIn->nPrbElm; i++)
     {
@@ -5386,20 +5391,11 @@ int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu)
 int32_t xran_init_PrbMap_from_cfg(struct xran_prb_map* p_PrbMapIn, struct xran_prb_map* p_PrbMapOut, uint32_t mtu)
 {
     int32_t i,j = 0;
-    int16_t iqwidth, compMeth;
     struct xran_prb_elm *p_prb_elm_src, *p_prb_elm_dst, *p_prbelm_ref, *p_prbelm_to_comp;
     int32_t nRBStart_tmp, nRBremain;
-    int32_t eth_xran_up_headers_sz;
     int32_t nmaxRB;
 
-    iqwidth = p_PrbMapIn->prbMap[0].iqWidth;
-    compMeth = p_PrbMapIn->prbMap[0].compMethod;
-    eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
-    nmaxRB  = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
-                (xran_get_iqdata_len(1, iqwidth, compMeth) + sizeof(struct data_section_hdr));
-
-    if (mtu==9600)
-        nmaxRB--;   //for some reason when mtu is 9600, only 195 RB can be sent, not 196
+    nmaxRB = xran_get_max_prb_per_pkt(mtu, p_PrbMapIn->prbMap[0].iqWidth, p_PrbMapIn->prbMap[0].compMethod);
 
     memcpy(p_PrbMapOut, p_PrbMapIn, sizeof(struct xran_prb_map));
     for (i = 0;i < p_PrbMapIn->nPrbElm; i++)
@@ -5504,21 +5500,12 @@ int32_t xran_init_PrbMap_from_cfg_for_rx(struct xran_prb_map* p_PrbMapIn, struct
 int32_t xran_init_PrbMap_by_symbol_from_cfg(struct xran_prb_map* p_PrbMapIn, struct xran_prb_map* p_PrbMapOut, uint32_t mtu, uint32_t xran_max_prb)
 {
     int32_t i = 0, j = 0, nPrbElm = 0;
-    int16_t iqwidth, compMeth;
     struct xran_prb_elm *p_prb_elm_src, *p_prb_elm_dst, *p_prbelm_ref, *p_prbelm_to_comp;
     struct xran_prb_elm prbMapTemp[XRAN_NUM_OF_SYMBOL_PER_SLOT];
     int32_t nRBStart_tmp, nRBremain, nStartSymb, nEndSymb, nRBStart, nRBEnd, nRBSize;
-    int32_t eth_xran_up_headers_sz;
     int32_t nmaxRB;
 
-    iqwidth = p_PrbMapIn->prbMap[0].iqWidth;
-    compMeth = p_PrbMapIn->prbMap[0].compMethod;
-    eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
-    nmaxRB  = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
-                (xran_get_iqdata_len(1, iqwidth, compMeth) + sizeof(struct data_section_hdr));
-
-    if (mtu==9600)
-        nmaxRB--;   //for some reason when mtu is 9600, only 195 RB can be sent, not 196
+    nmaxRB = xran_get_max_prb_per_pkt(mtu, p_PrbMapIn->prbMap[0].iqWidth, p_PrbMapIn->prbMap[0].compMethod);
 
     memcpy(p_PrbMapOut, p_PrbMapIn, sizeof(struct xran_prb_map));
     for(i = 0; i < XRAN_NUM_OF_SYMBOL_PER_SLOT; i++)
