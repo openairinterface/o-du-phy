@@ -598,7 +598,10 @@ uint8_t xran_get_num_eAxc(void *pHandle);
 uint8_t xran_get_num_eAxcUl(void *pHandle);
 uint8_t xran_get_num_ant_elm(void *pHandle);
 enum xran_category xran_get_ru_category(void *pHandle);
-uint16_t xran_get_beamid(void *pHandle, uint8_t dir, uint8_t cc_id, uint8_t ant_id, uint8_t slot_id);
+/* beamId of the PRACH C-plane section of TTI tti on PRACH eAxC ant_id of the occasion starting at symbol sym_id: the
+ * beam of the element of the PRACH PRB map of the slot (sFHPrachRxPrbMapBbuIoBufCtrl, filled by the application) on
+ * that symbol; 0 (no beamforming) if none */
+uint16_t xran_get_beamid(void *pHandle, uint8_t mu, uint32_t tti, uint8_t cc_id, uint8_t ant_id, uint8_t sym_id);
 
 int32_t xran_dev_create_ctx(uint32_t xran_ports_num);
 int32_t xran_dev_destroy_ctx();
