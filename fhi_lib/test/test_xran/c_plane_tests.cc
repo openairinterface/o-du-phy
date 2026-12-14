@@ -25,8 +25,12 @@
 #include "xran_ethernet.h"
 #include "xran_transport.h"
 #include "xran_cp_api.h"
+#include "xran_dev.h"
+#include "xran_cp_proc.h"
 
 #include <stdint.h>
+#include <cstdlib>
+#include <vector>
 
 #define DELETE_ARRAY(x)         { if(x) { delete[] x; x = nullptr; } }
 
@@ -1139,3 +1143,150 @@ TEST_P(C_plane, Perf)
 INSTANTIATE_TEST_CASE_P(UnitTest, C_plane,
         testing::ValuesIn(get_sequence(C_plane::get_number_of_cases("C_Plane"))));
 
+
+/***************************************************************************
+ * Multi-section C-plane messages (RunSlotPrbMapBySymbolEnable): the symbols that an O-RU derives from startSymbolId,
+ * symInc and numSymbol (O-RAN CUS 7.5.3.3 a) must be those of the PRB map elements
+ ***************************************************************************/
+
+namespace {
+
+constexpr int kMsMaxElm = XRAN_MAX_SECTIONS_PER_SLOT;
+constexpr int kMsMaxPrb = 273;
+
+struct MsPrbMap {
+    struct xran_prb_map *m;
+    MsPrbMap() : m((struct xran_prb_map *)calloc(1, sizeof(struct xran_prb_map) + kMsMaxElm * sizeof(struct xran_prb_elm))) {}
+    ~MsPrbMap() { free(m); }
+    MsPrbMap(const MsPrbMap &) = delete;
+    MsPrbMap &operator=(const MsPrbMap &) = delete;
+};
+
+struct MsSection {
+    int startSym;
+    int numSym;
+    int startPrb;
+    int numPrb;
+};
+
+/* one element per section, as built by the application (no MTU fragments) */
+void ms_fill(struct xran_prb_map *m, const std::vector<MsSection> &secs, bool generateCpPkt)
+{
+    m->nPrbElm = secs.size();
+    for (size_t i = 0; i < secs.size(); i++) {
+        struct xran_prb_elm *e = &m->prbMap[i];
+        *e = {};
+        e->nStartSymb  = secs[i].startSym;
+        e->numSymb     = secs[i].numSym;
+        e->nRBStart    = secs[i].startPrb;
+        e->nRBSize     = secs[i].numPrb;
+        e->nBeamIndex  = i;
+        e->iqWidth     = 9;
+        e->compMethod  = XRAN_COMPMETHOD_BLKFLOAT;
+        e->UP_nRBStart = secs[i].startPrb;
+        e->UP_nRBSize  = secs[i].numPrb;
+        e->generateCpPkt = generateCpPkt;
+        e->startSectId = i;
+    }
+}
+
+/* Decodes the messages as an O-RU does and checks each section against the elements of its startSectId: header
+ * symbol of the message, then symbol[s] = symbol[s-1] (symInc = 0) or symbol[s-1] + numSymbols[s-1] (symInc = 1),
+ * with symbol[0] = startSymbolId and numSymbols[0] = 1 (O-RAN CUS 7.5.3.3 a). Returns the number of messages. */
+int ms_check_placement(const struct xran_prb_map *m)
+{
+    struct xran_cp_sect_place place[kMsMaxElm];
+    const struct xran_prb_elm *e0 = &m->prbMap[0];
+    xran_cp_place_multisection(m, e0->nStartSymb, e0->numSymb, place);
+
+    int msgs = 0, sym = 0, num = 1, sections = 0;
+    for (uint32_t j = 0; j < m->nPrbElm; j++) {
+        const struct xran_prb_elm *e = &m->prbMap[j];
+        if (!e->generateCpPkt)
+            continue;
+        const struct xran_cp_sect_place *p = &place[j];
+        if (sections == 0 || p->newMsg) {
+            msgs++;
+            sym = sections == 0 ? e0->nStartSymb : p->startSymId;
+            num = 1;
+        }
+        if (p->symInc == XRAN_SYMBOLNUMBER_INC)
+            sym += num;
+        num = p->numSymbol;
+        sections++;
+
+        /* every element of the section, fragments included, is on the section's symbols */
+        for (uint32_t k = 0; k < m->nPrbElm; k++) {
+            if (m->prbMap[k].startSectId != e->startSectId)
+                continue;
+            EXPECT_EQ(sym, m->prbMap[k].nStartSymb) << "section " << e->startSectId << ", element " << k;
+            EXPECT_EQ(num, m->prbMap[k].numSymb) << "section " << e->startSectId << ", element " << k;
+        }
+    }
+    EXPECT_GT(sections, 0);
+    return msgs;
+}
+
+/* full-band runs of symbols, one per beam, split to the MTU by xran_init_PrbMap_from_cfg(): the fragments without
+ * generateCpPkt come before the element of their section */
+TEST(C_plane_multisection, FragmentedRunsFromCfg)
+{
+    MsPrbMap in, out;
+    ms_fill(in.m, {{0, 3, 0, kMsMaxPrb}, {3, 4, 0, kMsMaxPrb}, {7, 7, 0, kMsMaxPrb}}, true);
+    xran_init_PrbMap_from_cfg(in.m, out.m, 1500);
+    ASSERT_GT(out.m->nPrbElm, in.m->nPrbElm) << "expected MTU fragments";
+    EXPECT_EQ(ms_check_placement(out.m), 1);
+}
+
+/* xran_init_PrbMap_by_symbol_from_cfg(): one PRB range per run of symbols, the fragments after their section */
+TEST(C_plane_multisection, FragmentedBySymbol)
+{
+    MsPrbMap in, out;
+    ms_fill(in.m, {{0, 2, 0, 24}, {2, 6, 0, kMsMaxPrb}, {8, 6, 100, 50}}, true);
+    xran_init_PrbMap_by_symbol_from_cfg(in.m, out.m, 1500, kMsMaxPrb);
+    ASSERT_GT(out.m->nPrbElm, 3u) << "expected MTU fragments";
+    EXPECT_EQ(ms_check_placement(out.m), 1);
+}
+
+/* frequency-multiplexed sections on the same symbols, then the next symbols: symInc of the first section of the next
+ * run is relative to the numSymbol of the section right before it */
+TEST(C_plane_multisection, FrequencyMultiplexed)
+{
+    MsPrbMap m;
+    ms_fill(m.m, {{0, 2, 0, 24}, {0, 2, 50, 50}, {2, 3, 0, 24}, {2, 3, 30, 10}, {5, 9, 0, kMsMaxPrb}}, true);
+    EXPECT_EQ(ms_check_placement(m.m), 1);
+}
+
+/* sections on the same start symbol with different numSymbol: the next run follows the last of them */
+TEST(C_plane_multisection, SameStartDifferentLength)
+{
+    MsPrbMap m;
+    ms_fill(m.m, {{0, 4, 0, 24}, {0, 2, 50, 50}, {2, 12, 0, 24}}, true);
+    EXPECT_EQ(ms_check_placement(m.m), 1);
+
+    ms_fill(m.m, {{0, 2, 50, 50}, {0, 4, 0, 24}, {4, 10, 0, 24}}, true);
+    EXPECT_EQ(ms_check_placement(m.m), 1);
+}
+
+/* symbols without sections between runs: symInc cannot skip them, a new message starts after each gap */
+TEST(C_plane_multisection, GapStartsNewMessage)
+{
+    MsPrbMap m;
+    ms_fill(m.m, {{0, 1, 0, 24}, {0, 1, 40, 20}, {3, 2, 0, 24}, {5, 4, 0, 50}, {12, 2, 0, 24}}, true);
+    EXPECT_EQ(ms_check_placement(m.m), 3);
+}
+
+/* the first section takes the symbol range given for the slot, e.g. as adjusted to the DL symbols of a special slot */
+TEST(C_plane_multisection, FirstSectionAdjustedRange)
+{
+    MsPrbMap m;
+    ms_fill(m.m, {{0, 14, 0, 24}}, true);
+    struct xran_cp_sect_place place[kMsMaxElm];
+    xran_cp_place_multisection(m.m, 0, 6, place);
+    EXPECT_EQ(place[0].startSymId, 0);
+    EXPECT_EQ(place[0].numSymbol, 6);
+    EXPECT_EQ(place[0].symInc, XRAN_SYMBOLNUMBER_NOTINC);
+    EXPECT_EQ(place[0].newMsg, 0);
+}
+
+} // namespace

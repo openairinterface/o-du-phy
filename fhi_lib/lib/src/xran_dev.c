@@ -335,9 +335,20 @@ int32_t xran_get_common_counters(void *pXranLayerHandle, struct xran_common_coun
     }
 }
 
-uint16_t xran_get_beamid(void *pHandle, uint8_t dir, uint8_t cc_id, uint8_t ant_id, uint8_t slot_id)
+uint16_t xran_get_beamid(void *pHandle, uint8_t mu, uint32_t tti, uint8_t cc_id, uint8_t ant_id, uint8_t sym_id)
 {
-    return (0);     // NO BEAMFORMING
+    struct xran_device_ctx *pDevCtx = (struct xran_device_ctx *)pHandle;
+    const struct xran_buffer_list *pBufList =
+        &pDevCtx->perMu[mu].sFHPrachRxPrbMapBbuIoBufCtrl[tti % XRAN_N_FE_BUF_LEN][cc_id][ant_id].sBufferList;
+    if (pBufList->pBuffers == NULL || pBufList->pBuffers->pData == NULL)
+        return 0;   // no beamforming
+    const struct xran_prb_map *prbMap = (const struct xran_prb_map *)pBufList->pBuffers->pData;
+    for (uint32_t i = 0; i < prbMap->nPrbElm; i++) {
+        const struct xran_prb_elm *e = &prbMap->prbMap[i];
+        if (sym_id >= e->nStartSymb && sym_id < e->nStartSymb + e->numSymb)
+            return e->nBeamIndex;
+    }
+    return 0;
 }
 
 struct cb_elem_entry *xran_create_cb(XranSymCallbackFn cb_fn, void *cb_data, void* p_dev_ctx)

@@ -2101,6 +2101,24 @@ int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu);
 /**
  * @ingroup xran
  *
+ *   maximum number of PRBs of one U-plane packet (one data section) that fits the MTU. A PRB map element is sent in
+ *   one U-plane packet per symbol, so an application that builds its own PRB maps splits a section into elements
+ *   (fragments) of at most this many PRBs, as xran_init_PrbMap_from_cfg() does.
+ *
+ * @param mtu
+ *   MTU of the fronthaul interface
+ * @param iqWidth
+ *   IQ bit width (0: 16)
+ * @param compMeth
+ *   compression method
+ * @return
+ *    number of PRBs
+ */
+int32_t xran_get_max_prb_per_pkt(uint32_t mtu, int16_t iqWidth, int16_t compMeth);
+
+/**
+ * @ingroup xran
+ *
  *   function initialize PRB map from config input by symbol
  *
  * @param p_PrbMapIn

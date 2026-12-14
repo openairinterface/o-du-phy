@@ -620,12 +620,7 @@ void xran_process_nbiot_prach_cp(struct xran_device_ctx * pDevCtx, uint8_t mu)
 
                         uint8_t seqid = xran_get_cp_seqid(pDevCtx, XRAN_DIR_UL, ccId, portId);
 
-                        uint16_t beam_id = xran_get_beamid(pDevCtx, XRAN_DIR_UL, ccId, portId, 0);
-                        uint8_t bufId = tti % XRAN_N_FE_BUF_LEN;
-                        struct xran_buffer_list *pBufList = &(pDevCtx->perMu[mu].sFrontHaulRxPrbMapBbuIoBufCtrl[bufId][ccId][antId].sBufferList);
-                        struct xran_prb_map *prbMap = (struct xran_prb_map *)pBufList->pBuffers->pData;
-                        struct xran_prb_elm *pPrbElm = &prbMap->prbMap[0]; //mjoang
-                        beam_id = pPrbElm->nBeamIndex;
+                        uint16_t beam_id = xran_get_beamid(pDevCtx, mu, tti, ccId, antId, sym_id);
                         ret = generate_cpmsg_prach(pDevCtx, &params, sect_geninfo, mbuf, pDevCtx,
                                 frameId, sfId, 0, tti,
                                 beam_id, ccId, portId, 0, seqid, mu, sym_id);
@@ -1894,11 +1889,8 @@ xran_prepare_cp_ul_slot(uint16_t xran_port_id, uint32_t nSlotIdx,  uint32_t nCcS
                                 struct rte_mbuf *mbuf = xran_ethdi_mbuf_alloc();
                                 uint8_t seqid = xran_get_cp_seqid(pHandle, XRAN_DIR_UL, ccId, portId);
 
-                                beam_id = xran_get_beamid(pHandle, XRAN_DIR_UL, ccId, portId, slotId);
-                                pBufList = &(pDevCtx->perMu[mu].sFrontHaulRxPrbMapBbuIoBufCtrl[bufId][ccId][antId].sBufferList);
-                                struct xran_prb_map *prbMap = (struct xran_prb_map *)pBufList->pBuffers->pData;
-                                struct xran_prb_elm *pPrbElm = &prbMap->prbMap[0]; //mjoang
-                                beam_id = pPrbElm->nBeamIndex;
+                                beam_id = xran_get_beamid(pHandle, mu, tti, ccId, antId,
+                                                          pPrachCPConfig->startSymId + occasionid * pPrachCPConfig->duration);
                                 ret = generate_cpmsg_prach(pHandle, &params, sect_geninfo, mbuf, pDevCtx,
                                             frameId, sfId, slotId, tti,
                                             beam_id, ccId, portId, occasionid, seqid, mu, 0);
@@ -2147,11 +2139,8 @@ void tx_cp_ul_cb(struct rte_timer *tim, void *arg)
                             struct rte_mbuf *mbuf = xran_ethdi_mbuf_alloc();
                             uint8_t seqid = xran_get_cp_seqid(pHandle, XRAN_DIR_UL, ccId, portId);
 
-                            beam_id = xran_get_beamid(pHandle, XRAN_DIR_UL, ccId, portId, slotId);
-                            pBufList = &(pDevCtx->perMu[mu].sFrontHaulRxPrbMapBbuIoBufCtrl[bufId][ccId][antId].sBufferList);
-                            struct xran_prb_map *prbMap = (struct xran_prb_map *)pBufList->pBuffers->pData;
-                            struct xran_prb_elm *pPrbElm = &prbMap->prbMap[0]; //mjoang
-                            beam_id = pPrbElm->nBeamIndex;
+                            beam_id = xran_get_beamid(pHandle, mu, tti, ccId, antId,
+                                                      pPrachCPConfig->startSymId + occasionid * pPrachCPConfig->duration);
                             ret = generate_cpmsg_prach(pHandle, &params, sect_geninfo, mbuf, pDevCtx,
                                     frameId, sfId, slotId, tti,
                                     beam_id, ccId, portId, occasionid, seqid, mu, 0);
@@ -5340,24 +5329,29 @@ int32_t xran_set_debug_stop(int32_t value, int32_t count)
 }
 
 
-int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu)
+int32_t xran_get_max_prb_per_pkt(uint32_t mtu, int16_t iqWidth, int16_t compMeth)
 {
-    int32_t i,j = 0;
-    int16_t iqwidth, compMeth;
-    struct xran_prb_elm *p_prb_elm_src;
-    int32_t nRBremain;
-    int32_t eth_xran_up_headers_sz;
-    int32_t nmaxRB;
-    uint32_t nRBSize=0;
-
-    iqwidth = p_PrbMapIn->prbMap[0].iqWidth;
-    compMeth = p_PrbMapIn->prbMap[0].compMethod;
-    eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
-    nmaxRB  = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
-                (xran_get_iqdata_len(1, iqwidth, compMeth) + sizeof(struct data_section_hdr));
+    if (iqWidth == 0)
+        iqWidth = 16;   /* as the U-plane TX */
+    const int32_t eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
+    int32_t nmaxRB = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
+                (xran_get_iqdata_len(1, iqWidth, compMeth) + sizeof(struct data_section_hdr));
 
     if (mtu==9600)
         nmaxRB--;   //for some reason when mtu is 9600, only 195 RB can be sent, not 196
+
+    return nmaxRB;
+}
+
+int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu)
+{
+    int32_t i,j = 0;
+    struct xran_prb_elm *p_prb_elm_src;
+    int32_t nRBremain;
+    int32_t nmaxRB;
+    uint32_t nRBSize=0;
+
+    nmaxRB = xran_get_max_prb_per_pkt(mtu, p_PrbMapIn->prbMap[0].iqWidth, p_PrbMapIn->prbMap[0].compMethod);
 
     for (i = 0;i < p_PrbMapIn->nPrbElm; i++)
     {
@@ -5386,20 +5380,11 @@ int32_t xran_get_num_prb_elm(struct xran_prb_map* p_PrbMapIn, uint32_t mtu)
 int32_t xran_init_PrbMap_from_cfg(struct xran_prb_map* p_PrbMapIn, struct xran_prb_map* p_PrbMapOut, uint32_t mtu)
 {
     int32_t i,j = 0;
-    int16_t iqwidth, compMeth;
     struct xran_prb_elm *p_prb_elm_src, *p_prb_elm_dst, *p_prbelm_ref, *p_prbelm_to_comp;
     int32_t nRBStart_tmp, nRBremain;
-    int32_t eth_xran_up_headers_sz;
     int32_t nmaxRB;
 
-    iqwidth = p_PrbMapIn->prbMap[0].iqWidth;
-    compMeth = p_PrbMapIn->prbMap[0].compMethod;
-    eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
-    nmaxRB  = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
-                (xran_get_iqdata_len(1, iqwidth, compMeth) + sizeof(struct data_section_hdr));
-
-    if (mtu==9600)
-        nmaxRB--;   //for some reason when mtu is 9600, only 195 RB can be sent, not 196
+    nmaxRB = xran_get_max_prb_per_pkt(mtu, p_PrbMapIn->prbMap[0].iqWidth, p_PrbMapIn->prbMap[0].compMethod);
 
     memcpy(p_PrbMapOut, p_PrbMapIn, sizeof(struct xran_prb_map));
     for (i = 0;i < p_PrbMapIn->nPrbElm; i++)
@@ -5504,21 +5489,12 @@ int32_t xran_init_PrbMap_from_cfg_for_rx(struct xran_prb_map* p_PrbMapIn, struct
 int32_t xran_init_PrbMap_by_symbol_from_cfg(struct xran_prb_map* p_PrbMapIn, struct xran_prb_map* p_PrbMapOut, uint32_t mtu, uint32_t xran_max_prb)
 {
     int32_t i = 0, j = 0, nPrbElm = 0;
-    int16_t iqwidth, compMeth;
     struct xran_prb_elm *p_prb_elm_src, *p_prb_elm_dst, *p_prbelm_ref, *p_prbelm_to_comp;
     struct xran_prb_elm prbMapTemp[XRAN_NUM_OF_SYMBOL_PER_SLOT];
     int32_t nRBStart_tmp, nRBremain, nStartSymb, nEndSymb, nRBStart, nRBEnd, nRBSize;
-    int32_t eth_xran_up_headers_sz;
     int32_t nmaxRB;
 
-    iqwidth = p_PrbMapIn->prbMap[0].iqWidth;
-    compMeth = p_PrbMapIn->prbMap[0].compMethod;
-    eth_xran_up_headers_sz = sizeof(struct eth_xran_up_pkt_hdr) - sizeof(struct data_section_hdr);
-    nmaxRB  = (mtu - eth_xran_up_headers_sz - RTE_PKTMBUF_HEADROOM) /
-                (xran_get_iqdata_len(1, iqwidth, compMeth) + sizeof(struct data_section_hdr));
-
-    if (mtu==9600)
-        nmaxRB--;   //for some reason when mtu is 9600, only 195 RB can be sent, not 196
+    nmaxRB = xran_get_max_prb_per_pkt(mtu, p_PrbMapIn->prbMap[0].iqWidth, p_PrbMapIn->prbMap[0].compMethod);
 
     memcpy(p_PrbMapOut, p_PrbMapIn, sizeof(struct xran_prb_map));
     for(i = 0; i < XRAN_NUM_OF_SYMBOL_PER_SLOT; i++)
@@ -5594,25 +5570,27 @@ int32_t xran_init_PrbMap_by_symbol_from_cfg(struct xran_prb_map* p_PrbMapIn, str
 
     for(; i < XRAN_NUM_OF_SYMBOL_PER_SLOT; i++)
     {
-        if((prbMapTemp[i].nRBSize == 0))
-          break;
-        /* force using a separate section for each symbol in one multisection CP (both DL and UL) message;
-         * when generating DL UP, symbol index should be within nStartSymb and (nStartSymb + numSymb);
-         * nPrbElm doesn't have any affect on UL UP */
-        nPrbElm++;
-        prbMapTemp[nPrbElm].nStartSymb = prbMapTemp[i].nStartSymb;
-        prbMapTemp[nPrbElm].nRBStart = prbMapTemp[i].nRBStart;
-        prbMapTemp[nPrbElm].nRBSize = prbMapTemp[i].nRBSize;
-        prbMapTemp[nPrbElm].nBeamIndex = prbMapTemp[i].nBeamIndex;
-        prbMapTemp[nPrbElm].bf_weight_update = prbMapTemp[i].bf_weight_update;
-        prbMapTemp[nPrbElm].compMethod = prbMapTemp[i].compMethod;
-        prbMapTemp[nPrbElm].iqWidth = prbMapTemp[i].iqWidth;
-        prbMapTemp[nPrbElm].ScaleFactor = prbMapTemp[i].ScaleFactor;
-        prbMapTemp[nPrbElm].reMask = prbMapTemp[i].reMask;
-        prbMapTemp[nPrbElm].BeamFormingType = prbMapTemp[i].BeamFormingType;
+        if((nRBStart == prbMapTemp[i].nRBStart) && (nRBSize == prbMapTemp[i].nRBSize))
+        {
+                prbMapTemp[nPrbElm].numSymb++;
+        }
+        else
+        {
+            nPrbElm++;
+            prbMapTemp[nPrbElm].nStartSymb = prbMapTemp[i].nStartSymb;
+            prbMapTemp[nPrbElm].nRBStart = prbMapTemp[i].nRBStart;
+            prbMapTemp[nPrbElm].nRBSize = prbMapTemp[i].nRBSize;
+            prbMapTemp[nPrbElm].nBeamIndex = prbMapTemp[i].nBeamIndex;
+            prbMapTemp[nPrbElm].bf_weight_update = prbMapTemp[i].bf_weight_update;
+            prbMapTemp[nPrbElm].compMethod = prbMapTemp[i].compMethod;
+            prbMapTemp[nPrbElm].iqWidth = prbMapTemp[i].iqWidth;
+            prbMapTemp[nPrbElm].ScaleFactor = prbMapTemp[i].ScaleFactor;
+            prbMapTemp[nPrbElm].reMask = prbMapTemp[i].reMask;
+            prbMapTemp[nPrbElm].BeamFormingType = prbMapTemp[i].BeamFormingType;
 
-        nRBStart = prbMapTemp[i].nRBStart;
-        nRBSize = prbMapTemp[i].nRBSize;
+            nRBStart = prbMapTemp[i].nRBStart;
+            nRBSize = prbMapTemp[i].nRBSize;
+        }
     }
 
     for(i = 0; i < nPrbElm; i++)

@@ -59,6 +59,17 @@ xran_cp_create_and_send_section(uint8_t xranPortId, uint8_t ruPortId, int dir, i
         struct xran_prb_map *prbMap, struct xran_prb_elm_proc_info_t *prbElmProcInfo,
         enum xran_category category,  uint8_t ctx_id, uint8_t mu, bool useSectType3, uint8_t bbuoffload);
 
+/** Placement of the C-plane section of a PRB map element in a multi-section C-plane message */
+struct xran_cp_sect_place {
+    int16_t startSymId;     /**< first symbol of the section */
+    uint8_t numSymbol;
+    uint8_t symInc;         /**< enum xran_cp_symbolnuminc */
+    uint8_t newMsg;         /**< the section starts a new C-plane message, with startSymbolId = startSymId */
+};
+
+void xran_cp_place_multisection(const struct xran_prb_map *prbMap, int32_t startSym, int32_t numSyms,
+        struct xran_cp_sect_place *place);
+
 xran_status_t xran_vMu_cp_create_and_send_ssb_pkt(uint8_t xranPortId, uint8_t ruPortId, int dir, int tti2Proc, int ccId, uint8_t vMu, uint8_t mu);
     
 int32_t xran_transmit_cpmsg_prach(void *pHandle, struct xran_cp_gen_params *params, struct xran_section_gen_info *sect_geninfo, struct rte_mbuf *mbuf, struct xran_device_ctx *pxran_lib_ctx, 
